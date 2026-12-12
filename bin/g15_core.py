@@ -503,13 +503,7 @@ def read_local_version(version_file=None):
 
 def write_local_version(commit, repo_dir="", version_file=None):
     vfile = version_file or VERSION_FILE
-    os.makedirs(os.path.dirname(vfile), exist_ok=True)
-    payload = {"commit": commit, "repo_dir": repo_dir}
-    tmp_path = f"{vfile}.tmp.{os.getpid()}"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2)
-        f.write("\n")
-    os.replace(tmp_path, vfile)
+    config_store.write_json(vfile, {"commit": commit, "repo_dir": repo_dir})
 
 
 def local_build_update_notice(commit):
@@ -644,6 +638,7 @@ def stage_and_apply_update(
             old_version = stream.read()
     # Stage 2: Write all staged files next to their destinations before replacing any target
     pid = os.getpid()
+    stage = "apply"
     staged_entries = []
     staged_paths = []
     backups = []
@@ -671,6 +666,8 @@ def stage_and_apply_update(
         for staged_path, dest_path, prev_bytes, prev_mode in staged_entries:
             do_replace(staged_path, dest_path)
             backups.append((dest_path, prev_bytes, prev_mode))
+        stage = "version_record"
+        write_local_version(clean_sha, repo_dir, version_file=vfile)
     except Exception as apply_exc:
         rollback_errors = []
         for dest_path, prev_bytes, prev_mode in reversed(backups):
@@ -700,16 +697,7 @@ def stage_and_apply_update(
                 f"Apply failed ({apply_exc}) and rollback encountered errors: {'; '.join(rollback_errors)}",
                 rollback_errors=rollback_errors,
             ) from apply_exc
-        raise UpdateError("apply", f"Failed applying update (rolled back cleanly): {apply_exc}") from apply_exc
-
-    # Stage 4: Record installed version in user data dir (never touches development git checkout)
-    try:
-        write_local_version(clean_sha, repo_dir, version_file=version_file)
-    except Exception as ver_exc:
-        raise UpdateError(
-            "version_record",
-            f"Files updated to {clean_sha[:7]}, but failed recording version.json: {ver_exc}",
-        ) from ver_exc
+        raise UpdateError(stage, f"Failed applying update (rolled back cleanly): {apply_exc}") from apply_exc
 
     return clean_sha
 

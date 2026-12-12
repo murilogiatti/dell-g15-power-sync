@@ -68,6 +68,8 @@ def install_user(root, daemon_only=False, runner=subprocess.run, replace_fn=os.r
             if active_before[name]:
                 stopped.append(name)
             command('stop',name)
+        if daemon_only and 'dell-g15-tray.service' in existing:
+            command('disable','dell-g15-tray.service')
         for path,(content,_mode) in payloads.items():
             if content is None:
                 if path.exists(): path.unlink()
@@ -78,8 +80,6 @@ def install_user(root, daemon_only=False, runner=subprocess.run, replace_fn=os.r
         command('daemon-reload')
         desired = ['dell-g15-daemon.service']+([] if daemon_only else ['dell-g15-tray.service'])
         command('enable',*desired)
-        if daemon_only and 'dell-g15-tray.service' in existing:
-            command('disable','dell-g15-tray.service')
         for name in desired:
             command('restart',name)
             command('is-active','--quiet',name)

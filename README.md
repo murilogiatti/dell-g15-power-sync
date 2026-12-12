@@ -57,6 +57,8 @@ Não há instalação automática de serviços, extensões ou dependências. No 
 
 ### Comportamento implementado
 
+- Em modo automático, uma leitura ausente ou inválida suspende a aplicação do brilho até a recuperação da tela. O modo manual continua disponível. Após detectar uma suspensão, o daemon procura novamente o controlador e reaplica o estado. Não requer OpenRGB.
+
 - Brilho da tela em cinco faixas: 0–20 → 10%, 21–40 → 30%, 41–60 → 50%, 61–80 → 75%, 81–100 → 100%, com histerese de ±2%. `bl_power != 0` apaga os LEDs; a detecção depende do driver/compositor.
 - Cor única ou quatro zonas, efeitos static, breathing, pulse, morph, spectrum e rainbow. O limite RGB padrão é 230 por canal.
 - O daemon bloqueia em eventos netlink/inotify quando ocioso. A GUI consulta telemetria a cada três segundos em uma thread de trabalho; consultas e mudanças de perfis de energia também ficam fora da thread gráfica; não se promete CPU zero para toda a aplicação.
@@ -68,7 +70,7 @@ Não há instalação automática de serviços, extensões ou dependências. No 
 
 ### Estado do daemon e retorno de versão
 
-O painel mostra se o processo do daemon está acessível e se a última aplicação ao controlador teve sucesso. O arquivo `daemon-status.json` registra mudanças de estado, sem polling no daemon. O diagnóstico é do processo e da última tentativa; não é uma medição contínua do hardware.
+O painel mostra se o processo do daemon está acessível e se a última aplicação ao controlador teve sucesso. O arquivo `daemon-status.json` registra mudanças de estado, com verificação de recuperação a cada 30 segundos e nova tentativa após 5 segundos em caso de falha. O diagnóstico é do processo e da última tentativa; não é uma medição contínua do hardware.
 
 Antes de aplicar uma atualização, a versão anterior é preservada em `$XDG_DATA_HOME/dell-g15/update-rollback.json` (padrão `~/.local/share/dell-g15`). Para restaurá-la explicitamente:
 
