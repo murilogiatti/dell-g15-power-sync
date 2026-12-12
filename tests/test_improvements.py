@@ -49,8 +49,49 @@ class Improvements(unittest.TestCase):
                     set_profile_fn=lambda p:calls.append(p) or True,save_fn=lambda _:None)
             self.assertEqual(calls[-1],profile)
 
+    def test_bad_screen_then_recovery_and_partial_hid_failure(self):
+        screen = self.root / "screens" / "amdgpu_bl0"
+        screen.mkdir(parents=True)
+        state = {"ifd": -1, "hidraw_path": "fake"}
+        hw = mock.Mock(side_effect=[(True, (1,)), (False, (1,)), (True, (1,))])
+        def step():
+            daemon.process_daemon_sync_step(state, config_dir=str(self.root),
+                backlight_root=str(screen.parent), apply_hw_fn=hw)
+        try:
+            with mock.patch.object(daemon, "resolve_hidraw_dev", return_value="new"):
+                step()
+                (screen / "max_brightness").write_text("100")
+                for value in ("invalid", "-1", "101"):
+                    (screen / "brightness").write_text(value)
+                    step()
+                hw.assert_not_called()
+                for value in ("50", "90", "50", "50"):
+                    (screen / "brightness").write_text(value)
+                    step()
+                self.assertEqual([c.args[1] for c in hw.call_args_list], [50, 100, 50])
+                self.assertEqual(hw.call_args.args[0], "new")
+                self.assertTrue(state["hardware_ok"])
+        finally:
+            if state["ifd"] >= 0:
+                os.close(state["ifd"])
+
+    def test_daemon_only_disables_tray_before_removal(self):
+        tray = self.root / "config/systemd/user/dell-g15-tray.service"
+        tray.parent.mkdir(parents=True)
+        tray.write_text("old")
+        disabled = []
+        def runner(args, **kwargs):
+            if args[2:] == ["disable", tray.name]:
+                disabled.append(tray.read_text())
+            return subprocess.CompletedProcess(args, 0, "", "")
+        with mock.patch.dict(os.environ, HOME=str(self.root), XDG_CONFIG_HOME=str(self.root/"config"),
+                             XDG_DATA_HOME=str(self.root/"data")):
+            g15_install.install_user(Path(BIN_DIR).parent, daemon_only=True, runner=runner)
+        self.assertEqual(disabled, ["old"])
+        self.assertFalse(tray.exists())
+
     def boot_step(self,state,hw):
-        with mock.patch.object(daemon,'resolve_backlight_dir',return_value=None):
+        with mock.patch.object(daemon,'read_screen_state',return_value=(50, True)):
             return daemon.process_daemon_sync_step(state,config_dir=str(self.root),apply_hw_fn=hw)
 
     def test_boot_never_runs_without_persisted_admission(self):

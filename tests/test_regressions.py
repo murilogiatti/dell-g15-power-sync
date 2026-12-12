@@ -112,7 +112,7 @@ class Regressions(unittest.TestCase):
             return True, (0,1,2,3)
         state = {'backlight_dir':None, 'hidraw_path':'fake', 'ifd':-1}
         try:
-            with mock.patch.object(daemon, 'resolve_backlight_dir', return_value=None):
+            with mock.patch.object(daemon, 'read_screen_state', return_value=(50, True)):
                 daemon.process_daemon_sync_step(state, config_dir=str(self.root), apply_hw_fn=hw)
             result = core.load_config()
             self.assertEqual(result['manual_brightness'], 35)
@@ -159,7 +159,7 @@ class Regressions(unittest.TestCase):
             return False, zones
         state = {'backlight_dir':None, 'hidraw_path':'missing', 'ifd':-1}
         try:
-            with mock.patch.object(daemon, 'resolve_backlight_dir', return_value=None):
+            with mock.patch.object(daemon, 'read_screen_state', return_value=(50, True)):
                 daemon.process_daemon_sync_step(state, config_dir=str(self.root), apply_hw_fn=hw)
             latest = core.load_config()
             self.assertTrue(latest['save_boot'])
@@ -174,13 +174,13 @@ class Regressions(unittest.TestCase):
         packets = daemon.build_zone_packets(100, tuple(range(25)), config=cfg, save_boot=True)
         self.assertGreater(core.BOOT_SAVE_TIMEOUT_SEC, (len(packets)+2)*daemon.PACKET_DELAY_SEC)
 
-    def test_version_failure_reports_files_already_applied(self):
+    def test_version_failure_restores_previous_files(self):
         target = self.root/'asset'
         with mock.patch.object(core, 'write_local_version', side_effect=OSError('read-only version')):
             with self.assertRaises(core.UpdateError) as error:
                 core.stage_and_apply_update('d'*40, [('assets/a',str(target),0o644)], fetcher=lambda _:b'new')
         self.assertEqual(error.exception.stage, 'version_record')
-        self.assertEqual(target.read_bytes(), b'new')
+        self.assertFalse(target.exists())
 
     def test_probe_timeout_is_structured_failure(self):
         with mock.patch.object(core.subprocess, 'run', side_effect=subprocess.TimeoutExpired('probe',5)):
