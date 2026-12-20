@@ -72,7 +72,7 @@ class Regressions(unittest.TestCase):
     def test_rollback_failure_is_reported(self):
         real = os.replace
         def replace(src, dst):
-            if str(src).endswith('.2'):
+            if Path(dst).name == 'last':
                 raise OSError('swap failure')
             real(src, dst)
         def fail_restore(src, dst):
@@ -164,6 +164,7 @@ class Regressions(unittest.TestCase):
             latest = core.load_config()
             self.assertTrue(latest['save_boot'])
             self.assertEqual(latest['save_boot_seq'], seqs[0])
+            self.assertIsNone(latest['save_boot_status'])
             self.assertEqual(core.evaluate_boot_save_feedback(latest, first)[0], 'failed')
             self.assertEqual(core.evaluate_boot_save_feedback(latest, seqs[0])[0], 'pending')
         finally:
@@ -240,7 +241,12 @@ runpy.run_path(sys.argv[0],run_name='__main__')
     def test_uninstall_preserves_configuration(self):
         self.install_in_disposable_home(daemon_only=True, uninstall=True)
 
-    def install_in_disposable_home(self, daemon_only, uninstall=False):
+    def test_manager_missing_display_aborts_before_stopping_services(self):
+        if not core.check_backend_dependencies("gtk")[0]:
+            self.skipTest("GTK dependencies unavailable")
+        self.install_in_disposable_home(False, manager_display=False)
+
+    def install_in_disposable_home(self, daemon_only, uninstall=False, manager_display=True):
         home = self.root/'home'
         home.mkdir()
         fakebin = self.root/'commands'
@@ -249,7 +255,7 @@ runpy.run_path(sys.argv[0],run_name='__main__')
         for command in ('systemctl','busctl','powerprofilesctl','sudo','rpm-ostree'):
             file = fakebin/command
             if command == 'systemctl':
-                file.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$SERVICE_LOG"\nexit 0\n')
+                file.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$SERVICE_LOG"\necho DISPLAY=:99\nexit 0\n')
             else:
                 file.write_text('#!/bin/sh\nexit 1\n')
             file.chmod(0o755)
@@ -257,6 +263,10 @@ runpy.run_path(sys.argv[0],run_name='__main__')
                    XDG_DATA_HOME=str(home/'data'), PATH=str(fakebin)+os.pathsep+os.environ['PATH'],
                    SERVICE_LOG=str(log), PYTHONDONTWRITEBYTECODE='1')
         env['G15_UI_BACKEND'] = 'gtk'
+        env['DISPLAY'] = ':99'
+        if not manager_display:
+            manager = fakebin/"systemctl"
+            manager.write_text(manager.read_text().replace("echo DISPLAY=:99", "true"))
         config = home/'config/dell-g15/config.json'
         config.parent.mkdir(parents=True)
         config.write_text('{"manual_brightness":35}')
@@ -265,6 +275,12 @@ runpy.run_path(sys.argv[0],run_name='__main__')
             args.append('--daemon-only')
         result = subprocess.run(args,
                                 env=env, capture_output=True, text=True, timeout=20)
+        if not manager_display:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("graphical session", result.stderr)
+            self.assertFalse((home/".local/bin/g15-daemon").exists())
+            self.assertNotIn(" stop ", log.read_text())
+            return
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((home/'.local/bin/g15-daemon').exists())
         self.assertTrue((home/'config/systemd/user/dell-g15-daemon.service').exists())
@@ -299,7 +315,7 @@ runpy.run_path(sys.argv[0],run_name='__main__')
         commands.mkdir()
         log = self.root/'log'
         fake = commands/'systemctl'
-        fake.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$SERVICE_LOG"\nexit 0\n')
+        fake.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$SERVICE_LOG"\necho DISPLAY=:99\nexit 0\n')
         fake.chmod(0o755)
         env = dict(os.environ, HOME=str(home), PATH=str(commands)+os.pathsep+os.environ['PATH'],
                    SERVICE_LOG=str(log), XDG_CONFIG_HOME=str(home/'config'), XDG_DATA_HOME=str(home/'data'))
@@ -339,6 +355,47 @@ class GtkFeedback(unittest.TestCase):
         return SimpleNamespace(cfg={'save_boot_status':status}, _pending_boot_seq=42,
                                _boot_timeout_id=12, window=None,
                                send_osd_notification=mock.Mock())
+
+    def test_telemetry_delta_only_updates_header(self):
+        c = self.controller()
+        c._power_generation = 1
+        c._power_busy = False
+        c._daemon_label = "ok"
+        c.active_power_profile = "balanced"
+        c.telemetry = {"cpu_c": 53}
+        c.menu_items_flat = {1: {}}
+        c._bus = mock.Mock()
+        c._update_window_telemetry = mock.Mock()
+        c._notify_menu_updated = mock.Mock()
+        c._emit_item_prop_updated = mock.Mock()
+        done = self.gtk.G15ControlApp._on_poll_done
+        done(c, {"cpu_c": 53}, "balanced", "ok", 1)
+        c._update_window_telemetry.assert_not_called()
+        done(c, {"cpu_c": 54}, "balanced", "ok", 1)
+        c._emit_item_prop_updated.assert_called_once()
+        c._notify_menu_updated.assert_not_called()
+        self.assertIn("54", c.menu_items_flat[1]["label"].unpack())
+        done(c, {"cpu_c": 54}, "power-saver", "ok", 1)
+        c._notify_menu_updated.assert_called_once()
+
+    def test_hotkeys_reconnect_without_duplicate_watches(self):
+        c = self.controller()
+        c._evdev_fds = {}
+        c._evdev_sources = {}
+        c._on_evdev_readable = mock.Mock()
+        c._schedule_hotkeys = mock.Mock()
+        app = self.gtk.G15ControlApp
+        with mock.patch.object(core, "discover_evdev_hotkey_nodes", return_value=["fake"]), \
+             mock.patch.object(os, "open", side_effect=[51, 52]), \
+             mock.patch.object(os, "close"), \
+             mock.patch.object(self.gtk.GLib, "io_add_watch") as watch:
+            app._setup_hotkey_monitors(c)
+            app._setup_hotkey_monitors(c)
+            watch.assert_called_once()
+            app._close_evdev(c, 51)
+            c._schedule_hotkeys.assert_called_once()
+            app._setup_hotkey_monitors(c)
+            self.assertEqual(c._evdev_fds, {52: "fake"})
 
     def test_local_build_never_starts_remote_updates(self):
         from types import SimpleNamespace
