@@ -14,7 +14,12 @@ command -v systemctl >/dev/null || { echo "User systemd unavailable; nothing ins
 # All prerequisites are checked before stopping the installed application.
 systemctl --user show-environment >/dev/null
 if [ "$DAEMON_ONLY" = 0 ]; then
-    python3 "$SCRIPT_DIR/bin/g15-tray" --check-dependencies || exit 1
+    python3 "$SCRIPT_DIR/bin/g15-tray" --check-dependencies --require-display || exit 1
+    if ! systemctl --user is-active --quiet graphical-session.target ||
+       ! systemctl --user show-environment | grep -E '^(WAYLAND_DISPLAY|DISPLAY)=.+' >/dev/null; then
+        echo "Start installation in an active graphical session or use ./install.sh --daemon-only." >&2
+        exit 1
+    fi
 fi
 for source in g15-daemon g15-tray g15_config.py g15_install.py g15_core.py g15_gtk.py g15_qt.py; do
     test -r "$SCRIPT_DIR/bin/$source"

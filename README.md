@@ -16,7 +16,7 @@ Controla a iluminação de controladores Alienware AW-ELC USB `187c:0550` / `187
 ./install.sh
 ```
 
-O instalador verifica os componentes existentes e prepara todos os arquivos antes de interromper serviços. Falhas na substituição ou na inicialização acionam a recuperação dos arquivos e a tentativa de restauração dos serviços anteriores. Não instala pacotes, não usa privilégios administrativos, não modifica `/usr`, `/etc`, regras udev ou a imagem do sistema. Os arquivos da aplicação ficam em `~/.local/bin`, `$XDG_CONFIG_HOME/systemd/user` e `$XDG_DATA_HOME` (com os padrões `~/.config` e `~/.local/share`). Requer Python 3 e systemd de usuário existentes.
+A instalação completa requer uma sessão gráfica ativa com DISPLAY ou WAYLAND_DISPLAY também disponível no systemd do usuário. O instalador verifica os componentes existentes e prepara todos os arquivos antes de interromper serviços. Falhas na substituição ou na inicialização acionam a recuperação dos arquivos e a tentativa de restauração dos serviços anteriores. Não instala pacotes, não usa privilégios administrativos, não modifica `/usr`, `/etc`, regras udev ou a imagem do sistema. Os arquivos da aplicação ficam em `~/.local/bin`, `$XDG_CONFIG_HOME/systemd/user` e `$XDG_DATA_HOME` (com os padrões `~/.config` e `~/.local/share`). Requer Python 3 e systemd de usuário existentes.
 
 **Kinoite, Silverblue e outras distribuições imutáveis:** utiliza exclusivamente o que já está disponível. Não utiliza layering, ambientes Python adicionais, runtimes baixados ou containers para suprir dependências. A presença de Qt ou GTK não garante a presença dos bindings Python. Se faltar a GUI, instale explicitamente somente o daemon:
 
@@ -24,7 +24,7 @@ O instalador verifica os componentes existentes e prepara todos os arquivos ante
 ./install.sh --daemon-only
 ```
 
-Esse modo desativa o serviço gráfico anterior, preserva `config.json` e não instala atalhos gráficos. Se faltar Python ou acesso ao HID, o daemon também não poderá controlar o hardware. O instalador não concede permissões; as regras em `udev/` são apenas referência e não são aplicadas.
+O instalador registra esse modo em `version.json`. O atualizador e a reversão respeitam a escolha da versão de destino. Esse modo desativa o serviço gráfico anterior, preserva `config.json` e não instala atalhos gráficos. Se faltar Python ou acesso ao HID, o daemon também não poderá controlar o hardware. O instalador não concede permissões; as regras em `udev/` são apenas referência e não são aplicadas.
 
 ### Capacidades e requisitos existentes
 
@@ -61,18 +61,18 @@ Não há instalação automática de serviços, extensões ou dependências. No 
 
 - Brilho da tela em cinco faixas: 0–20 → 10%, 21–40 → 30%, 41–60 → 50%, 61–80 → 75%, 81–100 → 100%, com histerese de ±2%. `bl_power != 0` apaga os LEDs; a detecção depende do driver/compositor.
 - Cor única ou quatro zonas, efeitos static, breathing, pulse, morph, spectrum e rainbow. O limite RGB padrão é 230 por canal.
-- O daemon bloqueia em eventos netlink/inotify quando ocioso. A GUI consulta telemetria a cada três segundos em uma thread de trabalho; consultas e mudanças de perfis de energia também ficam fora da thread gráfica; não se promete CPU zero para toda a aplicação.
+- O daemon bloqueia em eventos netlink/inotify quando ocioso. A interface consulta sensores em segundo plano a cada 3 segundos com o painel aberto e aproximadamente a cada 12 segundos com o painel oculto. Mudanças de perfil via D-Bus antecipam a consulta. Se a leitura nativa falhar, o monitor limita as consultas externas a uma por minuto. As duas interfaces acompanham a reconexão das teclas de atalho.
 - Zonas conhecidas dos IDs de plataforma `0C01`, `0E03`, `0E07`, `0E0A`; demais controladores usam a contagem reportada ou fallback. Isso não comprova todos os modelos G15.
-- Gravação de boot com resposta HID, estado pendente/em execução/concluído e identificação própria da solicitação. A operação só começa após persistir sua admissão; uma confirmação que falhou ao salvar não provoca nova gravação. Após interrupção durante a operação, é necessária uma nova solicitação explícita. Prazo de 30 segundos; timeout significa ausência de confirmação no prazo, não prova de falha física. A resposta HID não equivale a leitura independente da EEPROM após reinicialização.
+- Gravação de boot com resposta HID, estado pendente/em execução/concluído e identificação própria da solicitação. O pedido fixa cores, efeito, velocidade e modo de brilho por até 30 segundos na mesma inicialização. Em modo automático, o daemon usa o brilho solicitado da tela ao admitir o pedido e recusa a gravação se a tela estiver apagada ou sem leitura válida. Em modo manual, usa o valor escolhido, mesmo com a tela apagada. A operação só começa após persistir sua admissão. Uma confirmação que falhou ao salvar não provoca nova gravação. Após interrupção durante a operação, é necessária uma nova solicitação explícita. Prazo de 30 segundos; timeout significa ausência de confirmação no prazo, não prova de falha física. A resposta HID não equivale a leitura independente da EEPROM após reinicialização.
 - Configuração compartilhada com snapshots: somente os campos alterados são mesclados sob lock, preservando edições independentes entre GUI, CLI e daemon. No mesmo campo, vence a última escrita.
-- Modo G solicita performance e restaura exatamente o perfil anterior (inclusive quando já era performance); falhas são reportadas. Isso não garante controle direto de ventoinhas ou equivalência ao Game Shift do firmware.
+- Ao desligar o modo G, o controlador restaura as cores e o perfil anterior. Se você escolher manualmente economia ou equilíbrio durante o modo G, ele restaura as cores e mantém o perfil escolhido. Isso não garante controle direto de ventoinhas ou equivalência ao Game Shift do firmware.
 - Atualizador consulta somente a última **release estável publicada**, resolve sua tag para um SHA completo, valida Python, prepara arquivos e substitui cada destino com recuperação de falhas. Não modifica o checkout Git. Instalações com alterações locais não publicadas não tentam atualizar pelo GitHub; reinstale após publicar o commit para habilitar atualizações remotas. Falhas de download, aplicação, recuperação, registro da versão e enfileiramento do reinício são diferenciadas. A recuperação em memória não resiste a SIGKILL/queda de energia como uma transação global. O reinício é enfileirado sem bloquear a própria GUI; conclusão pode ser consultada em `systemctl --user status`.
 
 ### Estado do daemon e retorno de versão
 
-O painel mostra se o processo do daemon está acessível e se a última aplicação ao controlador teve sucesso. O arquivo `daemon-status.json` registra mudanças de estado, com verificação de recuperação a cada 30 segundos e nova tentativa após 5 segundos em caso de falha. O diagnóstico é do processo e da última tentativa; não é uma medição contínua do hardware.
+O comando `./bin/g15-tray --diagnose` informa o brilho solicitado, o valor retornado pelo driver, o máximo e a escala. Esses valores não medem a luminância física. A sincronização continua usando `brightness`. O painel mostra se o processo do daemon está acessível e se a última aplicação ao controlador teve sucesso. O arquivo `daemon-status.json` registra mudanças de estado, com verificação de recuperação a cada 30 segundos e nova tentativa após 1 segundo na falha inicial e a cada 5 segundos nas seguintes. O diagnóstico é do processo e da última tentativa; não é uma medição contínua do hardware.
 
-Antes de aplicar uma atualização, a versão anterior é preservada em `$XDG_DATA_HOME/dell-g15/update-rollback.json` (padrão `~/.local/share/dell-g15`). Para restaurá-la explicitamente:
+Instalação, atualização e reversão compartilham uma trava. Após uma atualização bem-sucedida, a versão anterior fica em `$XDG_DATA_HOME/dell-g15/update-rollback.json` (padrão `~/.local/share/dell-g15`). Para restaurá-la explicitamente:
 
 ```bash
 ~/.local/bin/g15-tray --rollback
@@ -106,7 +106,7 @@ Desinstalação: `./uninstall.sh`. Remove arquivos de usuário e preserva a conf
 
 Linux control for Alienware AW-ELC `187c:0550` / `187c:0551`. The hardware daemon uses Python's standard library; GNOME uses GTK4/Libadwaita and KDE Plasma 6 uses PyQt6/QtQuick/Kirigami6, with isolated imports.
 
-Installation is user-only and never installs dependencies or changes `/usr`, `/etc`, udev rules or the system image, on either traditional or immutable distributions. Run `./bin/g15-tray --check-dependencies` before `./install.sh`. If graphical components are absent, use `./install.sh --daemon-only`. Existing Python, user systemd and HID permissions are still required. No layering, downloaded runtimes or containers are used as dependency workarounds.
+Installation is user-only and never installs dependencies or changes `/usr`, `/etc`, udev rules or the system image, on either traditional or immutable distributions. Run `./bin/g15-tray --check-dependencies` before `./install.sh`. If graphical components are absent, use `./install.sh --daemon-only`. Full installation requires an active graphical user session. Updates and rollback respect the installed mode. Existing Python, user systemd and HID permissions are still required. No layering, downloaded runtimes or containers are used as dependency workarounds.
 
 Use `--show` for the panel, `--diagnose` for optional capabilities, `--print-backend` or `--backend gtk|qt` for explicit selection. `--headless --cycle-backlight` and `--headless --toggle-gmode` operate without importing either toolkit. Missing dependencies never trigger a silent toolkit switch.
 

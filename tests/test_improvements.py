@@ -281,4 +281,170 @@ class Improvements(unittest.TestCase):
         self.install_failure('restart')
 
 
+    def simulate_sync(self, screen=(50, True)):
+        hw = mock.Mock(return_value=(True, (0, 1, 2, 3)))
+        state = {"hidraw_path": "fake", "ifd": -1}
+        try:
+            with mock.patch.object(daemon, "read_screen_state", return_value=screen):
+                daemon.process_daemon_sync_step(state, config_dir=str(self.root), apply_hw_fn=hw)
+        finally:
+            if state["ifd"] >= 0:
+                os.close(state["ifd"])
+        return [call for call in hw.call_args_list if call.kwargs.get("save_boot")]
+
+    def test_boot_snapshot_survives_edits_and_stale_read(self):
+        cfg = core.load_config()
+        cfg.update(zones_rgb=["FF0000"]*4, manual_brightness=75, sync_screen=False)
+        core.request_boot_save(cfg)
+        stale = core.load_config()
+        cfg.update(zones_rgb=["0000FF"]*4, manual_brightness=10)
+        core.save_config(cfg)
+        calls = self.simulate_sync((0, False))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].args[1], 75)
+        self.assertEqual(calls[0].kwargs["config"]["zones_rgb"], ["FF0000"]*4)
+        self.assertEqual(core.load_config()["zones_rgb"], ["0000FF"]*4)
+        with mock.patch.object(daemon, "load_config", return_value=stale):
+            self.assertEqual(self.simulate_sync(), [])
+        self.assertTrue(core.load_config()["save_boot_status"]["ok"])
+        core.request_boot_save(stale)
+        self.assertTrue(core.load_config()["save_boot"])
+
+    def test_boot_expired_other_boot_and_missing_snapshot(self):
+        for case in ("expired", "reboot", "legacy"):
+            cfg = core.load_config()
+            seq = core.request_boot_save(cfg)
+            def invalidate(current):
+                request = current["save_boot_request"]
+                if case == "expired":
+                    request["start"] -= 31_000_000_000
+                elif case == "reboot":
+                    request["boot"] = "another boot"
+                else:
+                    current["save_boot_request"] = None
+            core.update_config_preserving_concurrent_edits(invalidate)
+            self.assertEqual(self.simulate_sync(), [])
+            self.assertEqual(core.evaluate_boot_save_feedback(core.load_config(), seq)[0], "failed")
+
+    def test_auto_save_while_dark_is_not_replayed(self):
+        for screen in ((50, False), (None, True)):
+            core.request_boot_save(core.load_config())
+            self.assertEqual(self.simulate_sync(screen), [])
+            self.assertFalse(core.load_config()["save_boot"])
+            self.assertEqual(self.simulate_sync(), [])
+
+    def test_profile_change_exits_gmode_without_losing_keyboard(self):
+        cfg = core.load_config()
+        cfg.update(mode="pulse", per_zone=True, zones_rgb=["00FF00"]*4)
+        with mock.patch.object(core, "get_power_profile", return_value="balanced"), \
+             mock.patch.object(core, "set_power_profile", return_value=True) as setter:
+            core.run_power_action(cfg, "gmode", True)
+            core.run_power_action(cfg, "profile", "power-saver")
+            self.assertEqual(setter.call_args_list, [mock.call("performance"), mock.call("power-saver")])
+        self.assertIsNone(cfg["pre_gmode"])
+        self.assertFalse(cfg["g_mode"])
+        self.assertEqual(cfg["mode"], "pulse")
+        self.assertTrue(cfg["per_zone"])
+        self.assertEqual(cfg["zones_rgb"], ["00FF00"]*4)
+
+    def test_failed_backup_keeps_previous_rollback_and_version(self):
+        dest = self.root/"a"
+        dest.write_bytes(b"A")
+        files = [("assets/a", str(dest), 0o644)]
+        core.write_local_version("a"*40)
+        core.stage_and_apply_update("b"*40, files, lambda _: b"B")
+        with mock.patch.object(core, "write_update_backup", side_effect=OSError("disk")):
+            with self.assertRaises(core.UpdateError):
+                core.stage_and_apply_update("c"*40, files, lambda _: b"C")
+            self.assertEqual(dest.read_bytes(), b"B")
+            self.assertEqual(core.read_local_version()[0], "b"*40)
+            with self.assertRaises(OSError):
+                core.restore_previous_update(files_map=files)
+            self.assertEqual(dest.read_bytes(), b"B")
+        self.assertEqual(core.restore_previous_update(files_map=files), "a"*40)
+        self.assertEqual(dest.read_bytes(), b"A")
+
+    def test_rollback_creates_missing_directory(self):
+        dest = self.root/"missing"/"asset"
+        core.write_update_backup([(str(dest), b"old", 0o644)], core.VERSION_FILE)
+        core.restore_previous_update(files_map=[("assets/a", str(dest), 0o644)])
+        self.assertEqual(dest.read_bytes(), b"old")
+
+    def test_daemon_only_preserved_by_update_and_rollback(self):
+        dest = self.root/core.TRAY_UNIT
+        files = [("systemd/"+core.TRAY_UNIT, str(dest), 0o644)]
+        core.write_local_version("a"*40, daemon_only=True)
+        fetch = mock.Mock(return_value=b"unit")
+        core.stage_and_apply_update("b"*40, files, fetch)
+        fetch.assert_not_called()
+        self.assertTrue(core.daemon_only_install())
+        core.restore_previous_update(files_map=files)
+        self.assertTrue(core.daemon_only_install())
+        self.assertFalse(dest.exists())
+        with mock.patch.object(core.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
+            self.assertTrue(core.restart_systemd_services()[0])
+            self.assertNotIn(core.TRAY_UNIT, run.call_args.args[0])
+
+    def test_tray_cleanup_failure_does_not_block_daemon_restart(self):
+        core.write_local_version("a"*40, daemon_only=True)
+        def runner(args, **kwargs):
+            return subprocess.CompletedProcess(args, int("disable" in args), "", "disable failed")
+        with mock.patch.object(core.subprocess, "run", side_effect=runner) as run:
+            self.assertFalse(core.restart_systemd_services(False)[0])
+            self.assertIn("restart", run.call_args.args[0])
+            self.assertNotIn(core.TRAY_UNIT, run.call_args.args[0])
+
+    def test_legacy_daemon_mode_uses_installed_units(self):
+        config = self.root/"config"
+        units = config/"systemd/user"
+        units.mkdir(parents=True)
+        (units/"dell-g15-daemon.service").touch()
+        Path(core.VERSION_FILE).write_text('{"commit":"old"}')
+        with mock.patch.object(core, "CONFIG_DIR", str(config/"dell-g15")):
+            self.assertTrue(core.daemon_only_install())
+            (units/core.TRAY_UNIT).touch()
+            self.assertFalse(core.daemon_only_install())
+
+    def test_maintenance_lock_serializes_updates(self):
+        import threading
+        entered = threading.Event()
+        done = threading.Event()
+        errors = []
+        def update():
+            entered.set()
+            try:
+                core.stage_and_apply_update("b"*40, [], lambda _: b"unused")
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                done.set()
+        with core.config_lock(core.VERSION_FILE):
+            worker = threading.Thread(target=update, daemon=True)
+            worker.start()
+            self.assertTrue(entered.wait(2))
+            self.assertFalse(done.wait(0.1))
+        worker.join(3)
+        self.assertTrue(done.is_set())
+        self.assertFalse(errors)
+
+    def test_profile_native_and_limited_fallback(self):
+        native = mock.Mock(side_effect=["balanced", None, None, "performance"])
+        reader = core.ProfileReader(native)
+        with mock.patch.object(core, "get_power_profile", return_value="power-saver") as cli:
+            self.assertEqual([reader.read() for _ in range(4)],
+                             ["balanced", "power-saver", "power-saver", "performance"])
+            cli.assert_called_once()
+
+    def test_backlight_diagnostics_partial_data(self):
+        panel = self.root/"amdgpu_bl2"
+        panel.mkdir()
+        (panel/"brightness").write_text("65535")
+        (panel/"scale").write_text("linear")
+        (panel/"actual_brightness").write_text("unavailable")
+        info = core.backlight_diagnostics(str(self.root))[panel.name]
+        self.assertEqual(info["brightness"], 65535)
+        self.assertEqual(info["scale"], "linear")
+        self.assertIsNone(info["actual_brightness"])
+
+
 if __name__=='__main__':unittest.main()

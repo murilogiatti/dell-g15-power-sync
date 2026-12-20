@@ -210,7 +210,8 @@ class G15ControlApp(Adw.Application):
         self._last_gmode_ts = 0.0
         self._last_backlight_ts = 0.0
         self._pending_scancode = 0
-        self._evdev_fds = []
+        self._evdev_fds = {}
+        self._evdev_sources = {}
         self.local_commit, self.repo_dir = read_local_version()
         self.latest_commit = self.local_commit
         self.latest_commit_msg = ""
@@ -346,7 +347,16 @@ class G15ControlApp(Adw.Application):
         self._rebuild_menu_model()
         self._setup_dbus_tray()
         self._setup_config_monitor()
+        self._profile_reader = core.ProfileReader(self._native_profile)
+        self._next_poll = 0
+        self._watch_profiles()
         self._setup_hotkey_monitors()
+        try:
+            self._input_watch = Gio.File.new_for_path("/dev/input").monitor_directory(
+                Gio.FileMonitorFlags.NONE, None)
+            self._input_watch.connect("changed", lambda *_: self._schedule_hotkeys())
+        except GLib.Error:
+            pass
         GLib.timeout_add_seconds(3, self._on_telemetry_tick)
         GLib.timeout_add_seconds(12, self._initial_update_check)
         GLib.timeout_add_seconds(21600, self._periodic_update_check)
@@ -404,12 +414,19 @@ class G15ControlApp(Adw.Application):
             pass
 
     # --- Evdev Hotkey Monitors (Fn+F9 G-Mode & Fn+F5 Backlight) ---
+    def _schedule_hotkeys(self):
+        if not getattr(self, "_hotkey_timer", 0):
+            self._hotkey_timer = GLib.timeout_add(750, self._setup_hotkey_monitors)
+
     def _setup_hotkey_monitors(self):
+        self._hotkey_timer = 0
         for dev_node in core.discover_evdev_hotkey_nodes():
+            if dev_node in self._evdev_fds.values():
+                continue
             try:
                 fd = os.open(dev_node, os.O_RDONLY | os.O_NONBLOCK)
-                self._evdev_fds.append(fd)
-                GLib.io_add_watch(
+                self._evdev_fds[fd] = dev_node
+                self._evdev_sources[fd] = GLib.io_add_watch(
                     fd,
                     GLib.IO_IN | GLib.IO_ERR | GLib.IO_HUP,
                     self._on_evdev_readable,
@@ -419,12 +436,22 @@ class G15ControlApp(Adw.Application):
 
     def _close_evdev(self, fd):
         if fd in self._evdev_fds:
-            self._evdev_fds.remove(fd)
+            del self._evdev_fds[fd]
+            # A readable callback returning False removes its own source.
+            self._evdev_sources.pop(fd, None)
             os.close(fd)
+            self._schedule_hotkeys()
 
     def do_shutdown(self):
+        if hasattr(self, "_input_watch"):
+            self._input_watch.cancel()
+        if hasattr(self, "_profile_watch"):
+            self._profile_bus.signal_unsubscribe(self._profile_watch)
         for fd in list(self._evdev_fds):
+            GLib.source_remove(self._evdev_sources[fd])
             self._close_evdev(fd)
+        if getattr(self, "_hotkey_timer", 0):
+            GLib.source_remove(self._hotkey_timer)
         if hasattr(self, "_cfg_monitor"):
             self._cfg_monitor.cancel()
         Adw.Application.do_shutdown(self)
@@ -588,14 +615,42 @@ class G15ControlApp(Adw.Application):
             self._toast_overlay.add_toast(toast)
         return False
 
+    @staticmethod
+    def _native_profile():
+        try:
+            bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+            reply = bus.call_sync(core.PROFILE_BUS, core.PROFILE_PATH, core.PROPERTIES, "Get",
+                                  GLib.Variant("(ss)", (core.PROFILE_BUS, "ActiveProfile")),
+                                  GLib.VariantType.new("(v)"), Gio.DBusCallFlags.NONE, 1200, None)
+            return reply.unpack()[0]
+        except GLib.Error:
+            return None
+
+    def _watch_profiles(self):
+        try:
+            self._profile_bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+            self._profile_watch = self._profile_bus.signal_subscribe(
+                core.PROFILE_BUS, core.PROPERTIES, "PropertiesChanged", core.PROFILE_PATH,
+                core.PROFILE_BUS, Gio.DBusSignalFlags.NONE, self._profile_changed)
+        except GLib.Error:
+            pass
+
+    def _profile_changed(self, *_args):
+        self._next_poll = 0
+        self._on_telemetry_tick()
+
     def _on_telemetry_tick(self):
+        visible = self.window and self.window.get_visible()
+        if not visible and time.monotonic() < self._next_poll:
+            return True
         if self._poll_busy or self._power_busy:
             return True
+        self._next_poll = time.monotonic() + (3 if visible else 12)
         self._poll_busy = True
         generation = self._power_generation
         def worker():
             data = core.read_telemetry()
-            profile = core.get_power_profile()
+            profile = self._profile_reader.read()
             label = core.daemon_status_label()
             GLib.idle_add(self._on_poll_done, data, profile, label, generation)
         threading.Thread(target=worker, daemon=True).start()
@@ -605,11 +660,26 @@ class G15ControlApp(Adw.Application):
         self._poll_busy = False
         if generation != self._power_generation or self._power_busy:
             return False
+        if (data, profile, label) == (self.telemetry, self.active_power_profile, self._daemon_label):
+            return False
+        old_label = core.format_telemetry_label(self.telemetry)
+        profile_changed = self.active_power_profile != profile
         self.telemetry = data
         self.active_power_profile = profile
         self._daemon_label = label
         self._update_window_telemetry()
-        self._notify_menu_updated()
+        new_label = core.format_telemetry_label(data)
+        if profile_changed:
+            self._notify_menu_updated()
+        elif old_label != new_label:
+            props = {"label": GLib.Variant("s", new_label)}
+            self.menu_items_flat[1].update(props)
+            self._emit_item_prop_updated(1, props)
+        if old_label != new_label and self._bus:
+            try:
+                self._bus.emit_signal(None, SNI_PATH, "org.kde.StatusNotifierItem", "NewToolTip", None)
+            except GLib.Error:
+                pass
         return False
 
     def _emit_item_prop_updated(self, item_id, changed_props):
@@ -1266,13 +1336,6 @@ class G15ControlApp(Adw.Application):
                 "com.canonical.dbusmenu",
                 "LayoutUpdated",
                 GLib.Variant("(ui)", (self.menu_revision, 0)),
-            )
-            self._bus.emit_signal(
-                None,
-                SNI_PATH,
-                "org.kde.StatusNotifierItem",
-                "NewIcon",
-                None,
             )
         except Exception:
             pass
