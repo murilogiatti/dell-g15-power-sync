@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - name: Install shellcheck and PyGObject / GTK4 / Libadwaita
         run: |
@@ -35,7 +35,7 @@ jobs:
     steps:
       - name: Prepare disposable Qt test runner (not the user's system)
         run: dnf install -y git python3 python3-pyqt6 kf6-kirigami qt6-qtdeclarative qt6-qtquickcontrols2
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Qt/QML smoke and core regressions
         env:
           QT_QPA_PLATFORM: offscreen
