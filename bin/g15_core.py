@@ -14,6 +14,7 @@ import re
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 import urllib.error
@@ -97,7 +98,7 @@ VALID_MODES = ("static", "breathing", "pulse", "morph", "spectrum", "rainbow")
 
 # Maximum 25-zone spectrum EEPROM write is 106 HID packets (~5.3s of ioctl delays alone).
 # Use a bounded 30-second budget including controller discovery and ioctl overhead.
-BOOT_SAVE_TIMEOUT_SEC = 30
+from g15_config import BOOT_SAVE_TIMEOUT_SEC
 
 
 
@@ -425,6 +426,21 @@ def check_backend_dependencies(backend, require_display=False, env=None):
         return False, "probe_failed", str(exc)
 
 
+def backlight_diagnostics(root="/sys/class/backlight"):
+    result = {}
+    for node in sorted(glob.glob(os.path.join(root, "*"))):
+        values = {}
+        for key in ("brightness", "actual_brightness", "max_brightness", "bl_power", "scale"):
+            try:
+                with open(os.path.join(node, key), encoding="ascii") as stream:
+                    value = stream.read().strip()
+                values[key] = value if key == "scale" else int(value)
+            except (ValueError, OSError):
+                values[key] = None
+        result[os.path.basename(node)] = values
+    return result
+
+
 def probe_system_capabilities():
     """
     Side-effect-free probe of optional hardware/system capabilities:
@@ -459,6 +475,9 @@ def probe_system_capabilities():
         evdev_status = "permission_denied"
 
     return {
+        "backlight": backlight_diagnostics(),
+        "daemon": daemon_status_label(),
+        "daemon_only": daemon_only_install(),
         "immutable": is_immutable_system(),
         "hidraw_access": hid_status,
         "evdev_hotkeys": evdev_status,
@@ -501,15 +520,30 @@ def read_local_version(version_file=None):
     return commit, repo_dir
 
 
-def write_local_version(commit, repo_dir="", version_file=None):
+TRAY_UNIT = "dell-g15-tray.service"
+
+
+def daemon_only_install(version_file=None):
+    try:
+        with open(version_file or VERSION_FILE, encoding="utf-8") as stream:
+            info = json.load(stream)
+        if isinstance(info, dict) and isinstance(info.get("daemon_only"), bool):
+            return info["daemon_only"]
+    except (OSError, ValueError):
+        pass
+    if version_file and os.path.abspath(version_file) != os.path.abspath(VERSION_FILE):
+        return False
+    # Older installers omitted this flag. Only infer it for an installed daemon.
+    units = os.path.join(os.path.dirname(CONFIG_DIR), "systemd/user")
+    return (os.path.isfile(os.path.join(units, "dell-g15-daemon.service"))
+            and not os.path.isfile(os.path.join(units, TRAY_UNIT)))
+
+
+def write_local_version(commit, repo_dir="", version_file=None, daemon_only=None):
     vfile = version_file or VERSION_FILE
-    os.makedirs(os.path.dirname(vfile), exist_ok=True)
-    payload = {"commit": commit, "repo_dir": repo_dir}
-    tmp_path = f"{vfile}.tmp.{os.getpid()}"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2)
-        f.write("\n")
-    os.replace(tmp_path, vfile)
+    if daemon_only is None:
+        daemon_only = daemon_only_install(vfile)
+    config_store.write_json(vfile, {"commit": commit, "repo_dir": repo_dir, "daemon_only": daemon_only})
 
 
 def local_build_update_notice(commit):
@@ -585,18 +619,29 @@ class UpdateError(RuntimeError):
         self.rollback_errors = list(rollback_errors or [])
 
 
-def stage_and_apply_update(
+def stage_and_apply_update(target_sha, files_map=UPDATE_FILES_MAP, fetcher=None,
+                           repo_dir="", version_file=None, replace_fn=None):
+    version = version_file or VERSION_FILE
+    with config_lock(version):
+        daemon_only = daemon_only_install(version)
+        if daemon_only:
+            files_map = [row for row in files_map if row[0] != "systemd/" + TRAY_UNIT]
+        return _apply_update(target_sha, files_map, fetcher, repo_dir, version, replace_fn, daemon_only)
+
+
+def _apply_update(
     target_sha,
     files_map=UPDATE_FILES_MAP,
     fetcher=None,
     repo_dir="",
     version_file=None,
     replace_fn=None,
+    daemon_only=False,
 ):
     """
     Downloads all unique repository files pinned to `target_sha`, validates payloads
     (including Python syntax compilation for scripts/modules), stages every destination
-    file as a sibling `.staged.<pid>.<idx>` file, and swaps each file into place with
+    file as a unique sibling temporary file, and swaps each file into place with
     best-effort user-space rollback if an error occurs mid-swap.
 
     Note: Individual `os.replace` swaps with in-process rollback protect against network,
@@ -643,16 +688,16 @@ def stage_and_apply_update(
         with open(vfile, "rb") as stream:
             old_version = stream.read()
     # Stage 2: Write all staged files next to their destinations before replacing any target
-    pid = os.getpid()
+    stage = "apply"
     staged_entries = []
     staged_paths = []
     backups = []
     try:
-        for idx, (rel_path, dest_path, mode) in enumerate(files_map):
+        for rel_path, dest_path, mode in files_map:
             os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-            staged_path = f"{dest_path}.staged.{pid}.{idx}"
+            fd, staged_path = tempfile.mkstemp(prefix=".staged.", dir=os.path.dirname(dest_path))
             staged_paths.append(staged_path)
-            with open(staged_path, "wb") as f:
+            with os.fdopen(fd, "wb") as f:
                 f.write(payload_cache[rel_path])
             os.chmod(staged_path, mode)
             prev_bytes = None
@@ -666,26 +711,31 @@ def stage_and_apply_update(
         # Retain one previous version on disk before applying the new one.
         snapshot = [(dest, old, mode) for _tmp, dest, old, mode in staged_entries]
         snapshot.append((vfile, old_version, 0o600))
-        write_update_backup(snapshot, vfile)
         # Stage 3: Swap all staged files into place, rolling back on any error
         for staged_path, dest_path, prev_bytes, prev_mode in staged_entries:
             do_replace(staged_path, dest_path)
             backups.append((dest_path, prev_bytes, prev_mode))
-    except Exception as apply_exc:
+        stage = "version_record"
+        write_local_version(clean_sha, repo_dir, version_file=vfile, daemon_only=daemon_only)
+        backups.append((vfile, old_version, 0o600))
+        stage = "backup"
+        write_update_backup(snapshot, vfile)
+    except (Exception, KeyboardInterrupt) as apply_exc:
         rollback_errors = []
         for dest_path, prev_bytes, prev_mode in reversed(backups):
+            rb_tmp = None
             try:
                 if prev_bytes is None:
                     if os.path.exists(dest_path):
                         os.remove(dest_path)
                 else:
-                    rb_tmp = f"{dest_path}.rollback.{pid}"
-                    with open(rb_tmp, "wb") as rf:
+                    fd, rb_tmp = tempfile.mkstemp(prefix=".rollback.", dir=os.path.dirname(dest_path))
+                    with os.fdopen(fd, "wb") as rf:
                         rf.write(prev_bytes)
                     os.chmod(rb_tmp, prev_mode)
                     os.replace(rb_tmp, dest_path)
             except Exception as rb_exc:
-                rollback_errors.append(f"{dest_path}: {rb_exc}")
+                rollback_errors.append(f"{dest_path}: {rb_exc}, recovery path: {rb_tmp}")
 
         for staged_path in staged_paths:
             if os.path.exists(staged_path):
@@ -700,16 +750,7 @@ def stage_and_apply_update(
                 f"Apply failed ({apply_exc}) and rollback encountered errors: {'; '.join(rollback_errors)}",
                 rollback_errors=rollback_errors,
             ) from apply_exc
-        raise UpdateError("apply", f"Failed applying update (rolled back cleanly): {apply_exc}") from apply_exc
-
-    # Stage 4: Record installed version in user data dir (never touches development git checkout)
-    try:
-        write_local_version(clean_sha, repo_dir, version_file=version_file)
-    except Exception as ver_exc:
-        raise UpdateError(
-            "version_record",
-            f"Files updated to {clean_sha[:7]}, but failed recording version.json: {ver_exc}",
-        ) from ver_exc
+        raise UpdateError(stage, f"Failed applying update (rolled back cleanly): {apply_exc}") from apply_exc
 
     return clean_sha
 
@@ -728,7 +769,7 @@ def restore_previous_update(version_file=None, files_map=None):
     allowed = {str(dest) for _rel, dest, _mode in (files_map or UPDATE_FILES_MAP)} | {str(vfile)}
     if files_map is None:
         allowed.add(os.path.join(os.path.dirname(DATA_DIR), "applications/io.github.murilogiatti.DellG15Control.desktop"))
-    with config_lock(path):
+    with config_lock(vfile):
         with open(path, encoding="utf-8") as stream:
             records = json.load(stream)
         if not isinstance(records, list) or any(not isinstance(r, dict) or r.get("path") not in allowed for r in records):
@@ -747,7 +788,6 @@ def restore_previous_update(version_file=None, files_map=None):
                 raise ValueError("Invalid rollback payload encoding") from exc
             decoded.append((record, content))
         prepared, previous, applied = [], [], []
-        import tempfile
         try:
             for record, content in decoded:
                 dest = record["path"]
@@ -758,6 +798,7 @@ def restore_previous_update(version_file=None, files_map=None):
                 previous.append((dest, old, os.stat(dest).st_mode & 0o777 if old is not None else 0o600))
                 tmp = None
                 if content is not None:
+                    os.makedirs(os.path.dirname(dest), exist_ok=True)
                     fd, tmp = tempfile.mkstemp(prefix=".g15-rollback-", dir=os.path.dirname(dest))
                     prepared.append((dest, tmp))
                     with os.fdopen(fd, "wb") as stream:
@@ -771,7 +812,8 @@ def restore_previous_update(version_file=None, files_map=None):
                 else:
                     os.replace(tmp, dest)
                 applied.append(dest)
-        except Exception as apply_error:
+            write_update_backup(previous, vfile)
+        except (Exception, KeyboardInterrupt) as apply_error:
             recovery_errors = []
             for dest, content, mode in reversed(previous[:len(applied)]):
                 tmp = None
@@ -792,22 +834,32 @@ def restore_previous_update(version_file=None, files_map=None):
         finally:
             for _dest, tmp in prepared:
                 if tmp and os.path.exists(tmp): os.unlink(tmp)
-        write_update_backup(previous, vfile)
     return read_local_version(vfile)[0]
 
 
-def restart_systemd_services():
+def restart_systemd_services(previous_daemon_only=None):
     """Queue restart without waiting for the service containing this process to stop."""
-    units = ["dell-g15-daemon.service", "dell-g15-tray.service"]
-    try:
-        for args in (["daemon-reload"], ["--no-block", "restart", *units]):
+    daemon_only = daemon_only_install()
+    units = ["dell-g15-daemon.service"] + ([] if daemon_only else [TRAY_UNIT])
+    commands = [["daemon-reload"]]
+    if previous_daemon_only is not None and daemon_only != previous_daemon_only:
+        if daemon_only:
+            commands = [["stop", TRAY_UNIT], ["disable", TRAY_UNIT], ["daemon-reload"]]
+        else:
+            commands.append(["enable", TRAY_UNIT])
+    commands.append(["--no-block", "restart", *units])
+    errors = []
+    for args in commands:
+        try:
             result = subprocess.run(["systemctl", "--user", *args],
                                     capture_output=True, text=True, timeout=10)
             if result.returncode:
-                return False, result.stderr.strip() or f"systemctl {args}: {result.returncode}"
-        return True, "Restart queued; check systemctl --user status for completion."
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return False, str(exc)
+                errors.append(result.stderr.strip() or f"systemctl {args}: {result.returncode}")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            errors.append(str(exc))
+    if errors:
+        return False, " / ".join(errors)
+    return True, "Restart queued. Check systemctl --user status for completion."
 
 
 # --- Flat Hardware Telemetry Reader (/sys/class/hwmon) ---
@@ -818,6 +870,8 @@ def daemon_status_label():
         if not isinstance(status, dict) or type(status.get("pid")) is not int or status["pid"] <= 0:
             raise ValueError("Invalid daemon status")
         os.kill(status["pid"], 0)
+        if status.get("waiting_screen"):
+            return tr("Daemon ativo • Aguardando brilho da tela", "Daemon active • Waiting for screen brightness")
         if status.get("hardware_ok"):
             return tr("Daemon ativo • Controlador OK", "Daemon active • Controller OK")
         return tr("Daemon ativo • Controlador indisponível ou aplicação falhou", "Daemon active • Controller unavailable or write failed")
@@ -855,6 +909,7 @@ def read_telemetry(hwmon_root="/sys/class/hwmon"):
             try:
                 with open(os.path.join(hw_dir, "temp1_input"), "r", encoding="utf-8") as f:
                     data["gpu_c"] = int(f.read().strip()) // 1000
+                    data["gpu_driver"] = name
             except (OSError, ValueError):
                 pass
         elif name == "nvme" and data["nvme_c"] is None:
@@ -903,10 +958,37 @@ def format_detailed_telemetry_label(t):
     gpu_s = _fmt_temp(t.get("gpu_c"))
     nvme_s = _fmt_temp(t.get("nvme_c"))
     fans_s = _fmt_fans(t.get("fan1_rpm"), t.get("fan2_rpm"))
-    return f"CPU {cpu_s} • GPU {gpu_s} • NVMe {nvme_s} • {fans_s}"
+    gpu = {"amdgpu": "GPU AMD", "nouveau": "GPU NVIDIA"}.get(t.get("gpu_driver"), "GPU")
+    return f"CPU {cpu_s} • {gpu} {gpu_s} • NVMe {nvme_s} • {fans_s}"
 
 
 # --- Toolkit-Agnostic Power Profile Management ---
+PROFILE_BUS = "org.freedesktop.UPower.PowerProfiles"
+PROFILE_PATH = "/org/freedesktop/UPower/PowerProfiles"
+PROPERTIES = "org.freedesktop.DBus.Properties"
+
+
+class ProfileReader:
+    """Worker-side native reads, with rate-limited CLI fallback for older desktops."""
+    def __init__(self, native):
+        self.native = native
+        self.retry_after = 0
+        self.previous = None
+
+    def read(self):
+        try:
+            value = self.native()
+        except (OSError, RuntimeError, ImportError, AttributeError, TypeError):
+            value = None
+        if value in ("performance", "balanced", "power-saver"):
+            self.retry_after = 0
+            self.previous = value
+        elif time.monotonic() >= self.retry_after:
+            self.previous = get_power_profile()
+            self.retry_after = time.monotonic() + 60
+        return self.previous
+
+
 def _read_power_profile_raw():
     try:
         out = subprocess.check_output(
@@ -1036,6 +1118,25 @@ def apply_g_mode_transition(
             )
         return True, active_prof, title, body
 
+    prev_profile = restore_keyboard_after_gmode(cfg)
+    persist(cfg)
+    prof_ok = set_prof(prev_profile)
+    active_prof = prev_profile if prof_ok else get_prof()
+    title = tr("⚖️ Modo G Desativado", "⚖️ G-Mode Disabled")
+    if prof_ok:
+        body = tr(
+            f"Perfil {prev_profile} restaurado • Cores originais ativas",
+            f"Profile {prev_profile} restored • Original keyboard colors active",
+        )
+    else:
+        body = tr(
+            "Cores originais restauradas • Falha ao restaurar perfil de energia",
+            "Original keyboard colors restored • Failed to restore power profile",
+        )
+    return True, active_prof, title, body
+
+
+def restore_keyboard_after_gmode(cfg):
     pre = cfg.get("pre_gmode")
     prev_profile = "balanced"
     if isinstance(pre, dict):
@@ -1056,22 +1157,7 @@ def apply_g_mode_transition(
     cfg["g_mode"] = False
     cfg["pre_gmode"] = None
     cfg["force_seq"] = int(cfg.get("force_seq", 0)) + 1
-    persist(cfg)
-
-    prof_ok = set_prof(prev_profile)
-    active_prof = prev_profile if prof_ok else get_prof()
-    title = tr("⚖️ Modo G Desativado", "⚖️ G-Mode Disabled")
-    if prof_ok:
-        body = tr(
-            f"Perfil {prev_profile} restaurado • Cores originais ativas",
-            f"Profile {prev_profile} restored • Original keyboard colors active",
-        )
-    else:
-        body = tr(
-            "Cores originais restauradas • Falha ao restaurar perfil de energia",
-            "Original keyboard colors restored • Failed to restore power profile",
-        )
-    return True, active_prof, title, body
+    return prev_profile
 
 
 def run_power_action(cfg, kind, target=None):
@@ -1080,7 +1166,7 @@ def run_power_action(cfg, kind, target=None):
         return apply_g_mode_transition(cfg, target)
     ok = set_power_profile(target)
     if ok and target != "performance" and cfg.get("g_mode"):
-        cfg["g_mode"] = False
+        restore_keyboard_after_gmode(cfg)
         save_config(cfg)
     return True, get_power_profile(), tr("Perfil de energia", "Power profile"), (
         tr("Perfil aplicado: ", "Profile applied: ") + str(target) if ok
@@ -1153,10 +1239,16 @@ def apply_brightness_step(cfg, direction, save_fn=None):
 def request_boot_save(cfg, save_fn=None):
     """
     Prepares and saves a boot memory write request in `cfg`.
-    Returns the expected `force_seq` integer to match against `save_boot_status`.
+    Returns the expected `save_boot_seq` integer to match against `save_boot_status`.
     """
     persist = save_fn or save_config
     next_seq = max(time.time_ns(), int(cfg.get("save_boot_seq", 0)) + 1)
+    boot, start = config_store.boot_stamp()
+    clean = normalize_config(cfg)
+    cfg["save_boot_request"] = {
+        "seq": next_seq, "boot": boot, "start": start,
+        "fields": {k: clean[k] for k in config_store.BOOT_FIELDS},
+    }
     cfg["save_boot"] = True
     cfg["save_boot_status"] = None
     cfg["save_boot_seq"] = next_seq
@@ -1178,9 +1270,11 @@ def evaluate_boot_save_feedback(cfg, pending_seq):
     if not pending_seq:
         return "pending", "", "", ""
     status = cfg.get("save_boot_status")
+    if not isinstance(status, dict) or status.get("seq") != pending_seq:
+        status = cfg.get("previous_boot_result")
     if not isinstance(status, dict):
         return "pending", "", "", ""
-    if int(status.get("seq", 0)) != pending_seq:
+    if status.get("seq") != pending_seq:
         return "pending", "", "", ""
 
     st = str(status.get("state", "done")).strip().lower()
@@ -1213,12 +1307,12 @@ def evaluate_boot_save_feedback(cfg, pending_seq):
         "failed",
         tr("❌ Falha ao Gravar no Teclado", "❌ Failed to Save to Keyboard"),
         tr(
-            "Não foi possível gravar no controlador HID (verifique o serviço/dispositivo).",
-            "Could not write to the HID controller (check daemon/device).",
+            "Verifique o prazo, o brilho da tela e o acesso ao controlador.",
+            "Check the deadline, screen brightness and controller access.",
         ),
         tr(
-            "Falha ao gravar na memória do teclado (dispositivo indisponível).",
-            "Failed to write to keyboard memory (device unavailable).",
+            "Gravação no teclado recusada ou sem confirmação.",
+            "Keyboard write refused or unconfirmed.",
         ),
     )
 

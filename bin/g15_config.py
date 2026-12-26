@@ -6,6 +6,18 @@ import json
 import math
 import os
 import tempfile
+import time
+
+BOOT_SAVE_TIMEOUT_SEC = 30
+BOOT_FIELDS = ("mode", "speed", "per_zone", "zones_rgb", "zones_rgb2",
+               "power_cap", "manual_brightness", "sync_screen")
+
+
+def boot_stamp():
+    with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as stream:
+        return stream.read().strip(), time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+
+
 VALID_MODES = ("static", "breathing", "pulse", "morph", "spectrum", "rainbow")
 DEFAULT_CONFIG = {
     "sync_screen": True,
@@ -16,9 +28,11 @@ DEFAULT_CONFIG = {
     "zones_rgb": ["E6E6E6", "E6E6E6", "E6E6E6", "E6E6E6"],
     "zones_rgb2": ["00E5FF", "00E5FF", "00E5FF", "00E5FF"],
     "power_cap": True,
+    "save_boot_request": None,
     "save_boot": False,
     "save_boot_seq": 0,
     "save_boot_status": None,
+    "previous_boot_result": None,
     "g_mode": False,
     "pre_gmode": None,
     "force_seq": 0,
@@ -123,6 +137,25 @@ def normalize_config(raw):
     else:
         cfg["pre_gmode"] = None
 
+    request = raw.get("save_boot_request")
+    if cfg["save_boot"] and isinstance(request, dict):
+        fields = request.get("fields")
+        if isinstance(fields, dict) and all(k in fields for k in BOOT_FIELDS):
+            clean = normalize_config({k: fields[k] for k in BOOT_FIELDS})
+            if all(clean[k] == fields[k] for k in BOOT_FIELDS):
+                cfg["save_boot_request"] = {
+                    "fields": {k: clean[k] for k in BOOT_FIELDS},
+                    "boot": request.get("boot"),
+                    "start": _safe_int(request.get("start"), -1),
+                    "seq": _safe_int(request.get("seq"), -1),
+                }
+
+    previous = raw.get("previous_boot_result")
+    if isinstance(previous, dict) and isinstance(previous.get("ok"), bool):
+        cfg["previous_boot_result"] = {
+            "seq": _safe_int(previous.get("seq"), 0, 0, 9_223_372_036_854_775_807),
+            "state": "done", "ok": previous["ok"],
+        }
     sbs = raw.get("save_boot_status")
     if isinstance(sbs, dict):
         state = str(sbs.get("state", "")).strip().lower()
@@ -194,9 +227,14 @@ def save_config(cfg, path):
         if "force_seq" in changes:
             changes["force_seq"] = min(2_000_000_000, max(latest["force_seq"] + 1, changes["force_seq"]))
         # Never replace a newer boot request/feedback with an old UI snapshot.
-        if latest["save_boot_seq"] > cfg.get("save_boot_seq", 0):
-            for k in ("save_boot_seq", "save_boot", "save_boot_status"):
+        boot_keys = ("save_boot_seq", "save_boot", "save_boot_status", "save_boot_request")
+        if latest["save_boot_seq"] >= cfg.get("save_boot_seq", 0) and latest["save_boot_seq"]:
+            for k in boot_keys:
                 changes.pop(k, None)
+        elif "save_boot_seq" in changes and cfg.get("save_boot"):
+            # The pending flag can be unchanged in a UI snapshot that missed completion.
+            changes.update({k: cfg.get(k) for k in boot_keys})
+        changes.pop("previous_boot_result", None)
         latest.update(changes)
         merged = normalize_config(latest)
         write_json(path, merged)

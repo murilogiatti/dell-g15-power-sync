@@ -9,7 +9,13 @@ import tempfile
 
 
 def install_user(root, daemon_only=False, runner=subprocess.run, replace_fn=os.replace):
-    root = Path(root)
+    from g15_config import config_lock
+    data = Path(os.environ.get("XDG_DATA_HOME", Path.home()/".local/share"))
+    with config_lock(data/"dell-g15/version.json"):
+        return _install_user(Path(root), daemon_only, runner, replace_fn)
+
+
+def _install_user(root, daemon_only, runner, replace_fn):
     home = Path.home()
     config = Path(os.environ.get('XDG_CONFIG_HOME', home/'.config'))
     data = Path(os.environ.get('XDG_DATA_HOME', home/'.local/share'))
@@ -35,7 +41,7 @@ def install_user(root, daemon_only=False, runner=subprocess.run, replace_fn=os.r
         sha = git('rev-parse','HEAD') if not git('status','--porcelain') else 'unknown'
     except (OSError,subprocess.CalledProcessError):
         sha = 'unknown'
-    payloads[data/'dell-g15/version.json'] = (json.dumps({'commit':sha,'repo_dir':str(root)}).encode(),0o600)
+    payloads[data/'dell-g15/version.json'] = (json.dumps({'commit':sha,'repo_dir':str(root),'daemon_only':daemon_only}).encode(),0o600)
     # Read and stage everything before stopping any service.
     backups, staged = {}, {}
     applied, stopped = [], []
@@ -68,6 +74,8 @@ def install_user(root, daemon_only=False, runner=subprocess.run, replace_fn=os.r
             if active_before[name]:
                 stopped.append(name)
             command('stop',name)
+        if daemon_only and 'dell-g15-tray.service' in existing:
+            command('disable','dell-g15-tray.service')
         for path,(content,_mode) in payloads.items():
             if content is None:
                 if path.exists(): path.unlink()
@@ -78,8 +86,6 @@ def install_user(root, daemon_only=False, runner=subprocess.run, replace_fn=os.r
         command('daemon-reload')
         desired = ['dell-g15-daemon.service']+([] if daemon_only else ['dell-g15-tray.service'])
         command('enable',*desired)
-        if daemon_only and 'dell-g15-tray.service' in existing:
-            command('disable','dell-g15-tray.service')
         for name in desired:
             command('restart',name)
             command('is-active','--quiet',name)
@@ -89,7 +95,7 @@ def install_user(root, daemon_only=False, runner=subprocess.run, replace_fn=os.r
             import g15_core
             entries = [(str(path),content,mode) for path,(content,mode) in backups.items()]
             g15_core.write_update_backup(entries,str(version_path))
-    except Exception as exc:
+    except (Exception, KeyboardInterrupt) as exc:
         errors = []
         # Stop any newly started process before restoring its files.
         if applied:

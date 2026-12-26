@@ -111,8 +111,9 @@ def main(argv=None):
 
     if "--rollback" in clean_argv:
         try:
+            previous = core.daemon_only_install()
             version = core.restore_previous_update()
-            ok, detail = core.restart_systemd_services()
+            ok, detail = core.restart_systemd_services(previous)
             print(f"Restored version: {version}. {detail}")
             return 0 if ok else 1
         except (OSError, ValueError, RuntimeError) as exc:
@@ -123,7 +124,7 @@ def main(argv=None):
         print(json.dumps(core.probe_system_capabilities(), indent=2))
         return 0
     if "--check-dependencies" in clean_argv:
-        ok, status, message = core.check_backend_dependencies(backend)
+        ok, status, message = core.check_backend_dependencies(backend, require_display="--require-display" in clean_argv)
         print(f"{status}: {message}")
         return 0 if ok else 1
     # Explicit headless actions never load a graphical toolkit.

@@ -165,16 +165,14 @@ def read_int_file(path, default=0):
 
 
 def read_screen_state(backlight_dir):
-    """Returns (brightness_perc: int, screen_on: bool)."""
-    if not backlight_dir or not os.path.isdir(backlight_dir):
-        return 100, True
-
+    """Unknown brightness must never be interpreted as maximum brightness."""
+    if not backlight_dir:
+        return None, True
     bl_power = read_int_file(os.path.join(backlight_dir, "bl_power"), default=0)
-    curr = read_int_file(os.path.join(backlight_dir, "brightness"), default=100)
-    max_val = read_int_file(os.path.join(backlight_dir, "max_brightness"), default=100)
-
-    if max_val <= 0:
-        return 100, True
+    curr = read_int_file(os.path.join(backlight_dir, "brightness"), default=-1)
+    max_val = read_int_file(os.path.join(backlight_dir, "max_brightness"), default=-1)
+    if max_val <= 0 or not 0 <= curr <= max_val:
+        return None, bl_power == 0
 
     perc = (curr * 100) // max_val
     screen_on = bl_power == 0
@@ -554,6 +552,7 @@ def make_state_signature(cfg, eff_level):
 
 def publish_daemon_status(state, folder):
     payload = {"pid": os.getpid(), "hidraw": state.get("hidraw_path"),
+               "waiting_screen": state.get("waiting_screen", False),
                "hardware_ok": state.get("hardware_ok", False),
                "last_level": (state.get("last_sig") or [None])[0]}
     if payload == state.get("published_status"):
@@ -621,43 +620,73 @@ def process_daemon_sync_step(
 
     cfg = load_config(cfg_file)
     perc, screen_on = read_screen_state(state["backlight_dir"])
+    waiting = perc is None and screen_on and cfg.get("sync_screen", True)
+    if waiting and not state.get("waiting_screen"):
+        print("Waiting for a valid screen brightness reading.", file=sys.stderr, flush=True)
+    state["waiting_screen"] = waiting
+    if cfg["save_boot"]:
+        seq = cfg["save_boot_seq"]
+        cached = state.setdefault("boot_results", {})
+        admitted = None
+
+        def claim(latest):
+            nonlocal admitted
+            if not latest["save_boot"] or latest["save_boot_seq"] != seq:
+                return
+            status = latest["save_boot_status"] or {}
+            if status.get("seq") == seq:
+                # Never replay a request left running by an interrupted daemon.
+                cached.setdefault(seq, status.get("ok") is True)
+                return
+            request = latest["save_boot_request"]
+            boot, now = config_store.boot_stamp()
+            if (not request or request["seq"] != seq or request["boot"] != boot
+                    or not 0 <= now - request["start"] < config_store.BOOT_SAVE_TIMEOUT_SEC * 10**9):
+                cached[seq] = False
+                return
+            fields = request["fields"]
+            if fields["sync_screen"] and (perc is None or not screen_on):
+                cached[seq] = False
+                return
+            latest["save_boot_status"] = {"seq": seq, "state": "running", "ok": None}
+            admitted = fields
+
+        try:
+            cfg = update_config_preserving_concurrent_edits(claim, path=cfg_file)
+        except OSError as exc:
+            print(f"Cannot persist boot request; hardware write skipped: {exc}", file=sys.stderr, flush=True)
+            return cfg
+        if admitted is not None:
+            level, _ = compute_effective_state(admitted, perc, True, state.get("current_auto_zone", -1))
+            cached.clear()
+            cached[seq] = False
+            cached[seq], state["zone_ids"] = hw_apply(
+                state["hidraw_path"], level, state.get("zone_ids"), config=admitted, save_boot=True)
+            state["last_sig"] = None
+
+        def finalize(latest):
+            result = {"seq": seq, "state": "done", "ok": bool(cached[seq])}
+            if latest["save_boot_seq"] != seq:
+                latest["previous_boot_result"] = result
+                return
+            latest["save_boot"] = False
+            latest["save_boot_status"] = result
+
+        if seq in cached:
+            try:
+                cfg = update_config_preserving_concurrent_edits(finalize, path=cfg_file)
+                cached.pop(seq)
+            except OSError as exc:
+                print(f"Cannot persist boot confirmation: {exc}", file=sys.stderr, flush=True)
+        state["waiting_screen"] = perc is None and screen_on and cfg["sync_screen"]
+    if state["waiting_screen"]:
+        state["last_sig"] = None
+        state["hardware_ok"] = False
+        publish_daemon_status(state, cfg_dir)
+        return cfg
     eff_level, state["current_auto_zone"] = compute_effective_state(
         cfg, perc, screen_on, state.get("current_auto_zone", -1)
     )
-
-    if cfg.get("save_boot"):
-        req_seq = int(cfg.get("save_boot_seq", 0)) or int(cfg.get("force_seq", 0))
-        cached = state.setdefault("boot_results", {})
-        status = cfg.get("save_boot_status") or {}
-        if req_seq not in cached:
-            if status.get("seq") == req_seq and status.get("state") == "running":
-                # A previous process may have written EEPROM before crashing. Never replay it.
-                cached[req_seq] = False
-                print("Boot write interrupted; submit a new request to retry.", file=sys.stderr, flush=True)
-            else:
-                try:
-                    update_config_preserving_concurrent_edits(
-                        lambda latest: latest.update(save_boot_status={
-                            "seq": req_seq, "state": "running", "ok": None}), path=cfg_file)
-                except OSError as exc:
-                    print(f"Cannot persist boot request; hardware write skipped: {exc}", file=sys.stderr, flush=True)
-                    return cfg
-                # Remember admission before touching hardware, even if completion cannot be saved.
-                cached[req_seq] = False
-                cached[req_seq], state["zone_ids"] = hw_apply(
-                    state["hidraw_path"], eff_level, state.get("zone_ids"), config=cfg, save_boot=True)
-        def finalize(latest):
-            if (int(latest.get("save_boot_seq", 0)) or int(latest.get("force_seq", 0))) == req_seq:
-                latest["save_boot"] = False
-            latest["save_boot_status"] = {"seq": req_seq, "state": "done", "ok": bool(cached[req_seq])}
-        try:
-            cfg = update_config_preserving_concurrent_edits(finalize, path=cfg_file)
-        except OSError as exc:
-            print(f"Boot hardware result={cached[req_seq]}; cannot persist confirmation: {exc}", file=sys.stderr, flush=True)
-        state["last_sig"] = None
-        perc, screen_on = read_screen_state(state["backlight_dir"])
-        eff_level, state["current_auto_zone"] = compute_effective_state(
-            cfg, perc, screen_on, state.get("current_auto_zone", -1))
 
     new_sig = make_state_signature(cfg, eff_level)
     if new_sig != state.get("last_sig"):
@@ -667,6 +696,16 @@ def process_daemon_sync_step(
             state.get("zone_ids"),
             config=cfg,
         )
+        if not ok:
+            if state.get("hardware_ok") is not False:
+                path = state.get("hidraw_path")
+                reason = ("not detected" if not path or not os.path.exists(path)
+                          else "permission denied" if not os.access(path, os.R_OK | os.W_OK)
+                          else "controller communication failed")
+                print(f"HID {path or '-'}: {reason}. Retrying.", file=sys.stderr, flush=True)
+            # A partial write invalidates even the previously successful level.
+            state["last_sig"] = None
+            state["hidraw_path"] = None
         state["hardware_ok"] = ok
         if ok:
             print(
@@ -686,57 +725,30 @@ def run_daemon():
     signal.signal(signal.SIGTERM, handle_sig)
     signal.signal(signal.SIGINT, handle_sig)
 
-    backlight_dir = resolve_backlight_dir()
-    hidraw_path = resolve_hidraw_dev()
-    zone_ids = None
-    current_auto_zone = -1
-    last_sig = None
-
-    cfg = load_config()
-    perc, screen_on = read_screen_state(backlight_dir)
-    eff_level, current_auto_zone = compute_effective_state(
-        cfg, perc, screen_on, current_auto_zone
-    )
-    ok, zone_ids = apply_zone_to_hardware(hidraw_path, eff_level, zone_ids, config=cfg)
-    if ok:
-        last_sig = make_state_signature(cfg, eff_level)
-
-    if not ok:
-        print(f"HID unavailable or write failed: {hidraw_path or 'device not found'}; existing permissions are required.", file=sys.stderr, flush=True)
     sock = open_netlink_uevent_socket()
-    ifd, inotify_meta = open_inotify_watches(backlight_dir, return_meta=True)
-    state = {
-        "backlight_dir": backlight_dir,
-        "hidraw_path": hidraw_path,
-        "zone_ids": zone_ids,
-        "current_auto_zone": current_auto_zone,
-        "last_sig": last_sig,
-        "hardware_ok": ok,
-        "ifd": ifd,
-        "inotify_meta": inotify_meta,
-        "sock": sock,
-        "watch_fds": [sock] + ([ifd] if ifd >= 0 else []),
-    }
+    state = {"sock": sock, "ifd": -1, "backlight_dir": None}
+    pending_sync = pending_rebind = pending_bl_rebind = False
+    # CLOCK_BOOTTIME includes time asleep, CLOCK_MONOTONIC excludes it.
+    def suspend_offset():
+        return time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
 
-    print(
-        f"Dell G15 Ambient Sync started (Direct HID: {hidraw_path or 'waiting'}, "
-        f"Backlight: {backlight_dir or 'default'}, Initial: {perc}% -> Keyboard {eff_level}%)",
-        flush=True,
-    )
-
-    publish_daemon_status(state, CONFIG_DIR)
-    pending_sync = bool(cfg.get("save_boot"))
-    pending_rebind = False
-    pending_bl_rebind = False
-
+    offset = suspend_offset()
     try:
+        process_daemon_sync_step(state)
+        deadline = time.monotonic() + (30 if state.get("hardware_ok") else 1)
         while True:
-            timeout = (
-                DEBOUNCE_SEC
-                if (pending_sync or pending_rebind or pending_bl_rebind)
-                else None
-            )
+            pending = pending_sync or pending_rebind or pending_bl_rebind
+            timeout = max(0, deadline - time.monotonic())
+            if pending:
+                timeout = min(timeout, DEBOUNCE_SEC)
             readable, _, _ = select.select(state["watch_fds"], [], [], timeout)
+            current = suspend_offset()
+            if current - offset > 0.5:
+                pending_rebind = pending_bl_rebind = pending_sync = True
+            offset = current
+            if not readable:
+                # Recover missed kernel events without resending unchanged settings.
+                pending_sync = True
 
             if readable:
                 for rfd in readable:
@@ -758,13 +770,21 @@ def run_daemon():
                     elif rfd == state["ifd"]:
                         try:
                             raw_ev = os.read(state["ifd"], 4096)
-                            _ev_list, invalidated = parse_inotify_events(raw_ev)
+                            events, invalidated = parse_inotify_events(raw_ev)
+                            cfg_wd = state["inotify_meta"].get("config_wd")
+                            if not invalidated and not any(
+                                wd != cfg_wd or name == "config.json" or mask & 0x4000
+                                for wd, mask, name in events
+                            ):
+                                continue
                             if invalidated:
                                 pending_bl_rebind = True
                         except OSError:
                             pending_bl_rebind = True
                         pending_sync = True
-                continue
+                if time.monotonic() < deadline:
+                    continue
+                pending_sync = True
 
             if pending_sync or pending_rebind or pending_bl_rebind:
                 process_daemon_sync_step(
@@ -772,6 +792,8 @@ def run_daemon():
                     pending_rebind=pending_rebind,
                     pending_bl_rebind=pending_bl_rebind,
                 )
+                retry = not state.get("hardware_ok") or state["ifd"] < 0 or state.get("waiting_screen")
+                deadline = time.monotonic() + (5 if retry else 30)
                 pending_sync = False
                 pending_rebind = False
                 pending_bl_rebind = False
@@ -787,4 +809,10 @@ def run_daemon():
 
 
 if __name__ == "__main__":
-    sys.exit(run_daemon() or 0)
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    with open(os.path.join(CONFIG_DIR, "daemon.lock"), "a") as guard:
+        try:
+            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit("Another G15 daemon is already active.")
+        sys.exit(run_daemon() or 0)

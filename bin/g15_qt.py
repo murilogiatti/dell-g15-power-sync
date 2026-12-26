@@ -720,7 +720,7 @@ class G15QtController(QObject):
         self._last_gmode_ts = 0.0
         self._last_backlight_ts = 0.0
         self._pending_scancode = 0
-        self._evdev_fds = []
+        self._evdev_fds = {}
         self._evdev_notifiers = []
 
         self._boot_timer = QTimer(self)
@@ -734,6 +734,14 @@ class G15QtController(QObject):
         self._pollFinished.connect(self._on_poll_done)
         self._setup_tray_icon()
         self._setup_config_watcher()
+        self._profile_reader = core.ProfileReader(self._native_profile)
+        self._next_poll = 0
+        self._watch_profiles()
+        self._hotkey_timer = QTimer(self)
+        self._hotkey_timer.setSingleShot(True)
+        self._hotkey_timer.timeout.connect(self._setup_hotkey_monitors)
+        self._input_watch = QFileSystemWatcher(["/dev/input"], self)
+        self._input_watch.directoryChanged.connect(lambda _: self._hotkey_timer.start(750))
         self._setup_hotkey_monitors()
 
         self._telemetry_timer = QTimer(self)
@@ -1106,6 +1114,7 @@ class G15QtController(QObject):
 
         act_telemetry = QAction(core.format_telemetry_label(self.telemetry), self.tray_menu)
         act_telemetry.setEnabled(False)
+        self._telemetry_action = act_telemetry
         self.tray_menu.addAction(act_telemetry)
 
         act_open = QAction(
@@ -1195,6 +1204,8 @@ class G15QtController(QObject):
 
         # Power Profiles Submenu
         pwr_menu = self.tray_menu.addMenu(core.tr("⚡ Perfil de Energia", "⚡ Power Profile"))
+        self._power_menu = pwr_menu
+        self._power_actions = {}
         pwr_group = QActionGroup(pwr_menu)
         pwr_group.setExclusive(True)
         pwr_menu.setEnabled(self.active_power_profile is not None)
@@ -1203,6 +1214,7 @@ class G15QtController(QObject):
             act_p.setCheckable(True)
             act_p.setChecked(self.active_power_profile == prof_id)
             act_p.triggered.connect(lambda _c=False, p=prof_id: self._apply_power_profile(p))
+            self._power_actions[prof_id] = act_p
             pwr_menu.addAction(act_p)
 
         self.tray_menu.addSeparator()
@@ -1282,9 +1294,11 @@ class G15QtController(QObject):
 
     def _setup_hotkey_monitors(self):
         for dev_node in core.discover_evdev_hotkey_nodes():
+            if dev_node in self._evdev_fds.values():
+                continue
             try:
                 fd = os.open(dev_node, os.O_RDONLY | os.O_NONBLOCK)
-                self._evdev_fds.append(fd)
+                self._evdev_fds[fd] = dev_node
                 notifier = QSocketNotifier(fd, QSocketNotifier.Type.Read, self)
                 notifier.activated.connect(lambda *_args, sock_fd=fd: self._on_evdev_readable(sock_fd))
                 self._evdev_notifiers.append(notifier)
@@ -1295,13 +1309,23 @@ class G15QtController(QObject):
         for notifier in self._evdev_notifiers:
             if int(notifier.socket()) == fd:
                 notifier.setEnabled(False)
+                self._evdev_notifiers.remove(notifier)
+                notifier.deleteLater()
+                break
         if fd in self._evdev_fds:
-            self._evdev_fds.remove(fd)
+            del self._evdev_fds[fd]
             os.close(fd)
+            self._hotkey_timer.start(750)
 
     def close(self):
+        self._input_watch.blockSignals(True)
+        self._telemetry_timer.stop()
+        if hasattr(self, "_profile_bus"):
+            self._profile_bus.disconnect(core.PROFILE_BUS, core.PROFILE_PATH,
+                core.PROPERTIES, "PropertiesChanged", self._profile_changed)
         for fd in list(self._evdev_fds):
             self._close_evdev(fd)
+        self._hotkey_timer.stop()
 
     def _on_evdev_readable(self, fd):
         pkt_size = core.INPUT_EVENT_STRUCT.size
@@ -1346,14 +1370,49 @@ class G15QtController(QObject):
                 self._last_backlight_ts = now
                 self.cycle_backlight_mode(notify=True)
 
+    @staticmethod
+    def _native_profile():
+        from PyQt6.QtDBus import QDBusConnection, QDBusMessage, QDBus
+        message = QDBusMessage.createMethodCall(
+            core.PROFILE_BUS, core.PROFILE_PATH, core.PROPERTIES, "Get")
+        message.setArguments([core.PROFILE_BUS, "ActiveProfile"])
+        # Keep blocking worker calls separate from the GUI signal connection.
+        bus = QDBusConnection.connectToBus(QDBusConnection.BusType.SystemBus, "g15-profile-reader")
+        try:
+            reply = bus.call(message, QDBus.CallMode.Block, 1200)
+        finally:
+            QDBusConnection.disconnectFromBus("g15-profile-reader")
+        if reply.type() == QDBusMessage.MessageType.ReplyMessage and reply.arguments():
+            value = reply.arguments()[0]
+            return value.variant() if hasattr(value, "variant") else value
+
+    def _watch_profiles(self):
+        try:
+            from PyQt6.QtDBus import QDBusConnection
+            bus = QDBusConnection.systemBus()
+            if bus.connect(core.PROFILE_BUS, core.PROFILE_PATH,
+                           core.PROPERTIES, "PropertiesChanged", self._profile_changed):
+                self._profile_bus = bus
+        except (ImportError, RuntimeError, TypeError):
+            pass
+
+    @pyqtSlot()
+    def _profile_changed(self):
+        self._next_poll = 0
+        self._on_telemetry_tick()
+
     def _on_telemetry_tick(self):
+        visible = any(w.isVisible() for w in self.app.topLevelWindows())
+        if not visible and time.monotonic() < self._next_poll:
+            return True
         if self._poll_busy or self._power_busy:
             return True
+        self._next_poll = time.monotonic() + (3 if visible else 12)
         self._poll_busy = True
         generation = self._power_generation
         def worker():
             data = core.read_telemetry()
-            profile = core.get_power_profile()
+            profile = self._profile_reader.read()
             label = core.daemon_status_label()
             self._pollFinished.emit(data, profile, label, generation)
         threading.Thread(target=worker, daemon=True).start()
@@ -1363,12 +1422,20 @@ class G15QtController(QObject):
         self._poll_busy = False
         if generation != self._power_generation or self._power_busy:
             return False
+        if (data, profile, label) == (self.telemetry, self.active_power_profile, self._daemon_label):
+            return False
+        old_label = core.format_telemetry_label(self.telemetry)
+        profile_changed = self.active_power_profile != profile
         self.telemetry = data
         self.active_power_profile = profile
         self._daemon_label = label
         self.tray.setToolTip(f"{label} • {core.format_telemetry_label(data)}")
-        if not self.tray_menu.isVisible():
-            self._rebuild_tray_menu()
+        if old_label != core.format_telemetry_label(data):
+            self._telemetry_action.setText(core.format_telemetry_label(data))
+        if profile_changed:
+            self._power_menu.setEnabled(profile is not None)
+            for name, action in self._power_actions.items():
+                action.setChecked(name == profile)
         self.telemetryChanged.emit()
         return False
 
